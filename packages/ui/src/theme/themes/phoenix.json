@@ -1,0 +1,64 @@
+{
+  "$schema": "https://opencode.ai/desktop-theme.json",
+  "name": "Phoenix",
+  "id": "phoenix",
+  "light": {
+    "palette": {
+      "neutral": "#fff5f5",
+      "ink": "#291214",
+      "primary": "#d94545",
+      "accent": "#e85d5d",
+      "success": "#1e754c",
+      "warning": "#9c5e00",
+      "error": "#c9313d",
+      "info": "#b84560",
+      "interactive": "#d94545",
+      "diffAdd": "#1e754c",
+      "diffDelete": "#c9313d"
+    },
+    "overrides": {
+      "text-weak": "#73494d",
+      "syntax-comment": "#7d5256",
+      "syntax-keyword": "#c7383e",
+      "syntax-string": "#1d7048",
+      "syntax-primitive": "#b5355a",
+      "syntax-property": "#b85020",
+      "syntax-type": "#8c4a12",
+      "syntax-constant": "#b8323e"
+    },
+    "v2Overrides": {
+      "v2-background-bg-contrast": "#7a1f24",
+      "v2-border-border-focus": "#e85d5d"
+    }
+  },
+  "dark": {
+    "palette": {
+      "neutral": "#1d1214",
+      "ink": "#fff2f2",
+      "primary": "#f87171",
+      "accent": "#fca5a5",
+      "success": "#7ddba6",
+      "warning": "#f5c77e",
+      "error": "#ff6b78",
+      "info": "#f9a8d4",
+      "interactive": "#f87171",
+      "diffAdd": "#7ddba6",
+      "diffDelete": "#ff6b78"
+    },
+    "overrides": {
+      "text-weak": "#b89396",
+      "syntax-comment": "#9e7a7d",
+      "syntax-keyword": "#f87171",
+      "syntax-string": "#8be3b0",
+      "syntax-primitive": "#f9a8d4",
+      "syntax-property": "#fdba74",
+      "syntax-type": "#fcd34d",
+      "syntax-constant": "#fca5a5"
+    },
+    "v2Overrides": {
+      "v2-background-bg-icon-button-contrast": "#f8a1a1",
+      "v2-icon-icon-inverse": "var(--v2-grey-1100)",
+      "v2-border-border-focus": "#f87171"
+    }
+  }
+}

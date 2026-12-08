@@ -1,0 +1,289 @@
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+
+export type RoutingStrategy = "priority" | "round-robin"
+
+export interface ProviderPoolConfig {
+  readonly keys?: ReadonlyArray<string>
+  readonly strategy?: RoutingStrategy
+  readonly baseURL?: string
+}
+
+export interface PhoenixRouterConfig {
+  readonly strategy?: RoutingStrategy
+  readonly freeOrder?: ReadonlyArray<string>
+  readonly providers?: Readonly<Record<string, ProviderPoolConfig>>
+}
+
+export interface KeyCooldown {
+  readonly until: number
+  readonly reason: "rate_limit" | "depleted" | "unauthorized" | "server_error"
+  readonly status: number
+}
+
+export interface FreeModelCandidate {
+  readonly providerID: string
+  readonly modelID: string
+  readonly tools: boolean
+  readonly context: number
+}
+
+const DEFAULT_FREE_ORDER: ReadonlyArray<string> = ["opencode", "openrouter", "unorouter"]
+const RATE_LIMIT_COOLDOWN_MS = 60_000
+const DEPLETED_COOLDOWN_MS = 24 * 60 * 60 * 1000
+const UNAUTHORIZED_COOLDOWN_MS = 60 * 60 * 1000
+const SERVER_ERROR_COOLDOWN_MS = 30_000
+const MAX_RETRY_AFTER_MS = 15 * 60 * 1000
+
+const PROVIDER_ENV_KEYS: Readonly<Record<string, { readonly multi: string; readonly single: string }>> = {
+  opencode: { multi: "PHOENIX_OPENCODE_API_KEYS", single: "OPENCODE_API_KEY" },
+  openrouter: { multi: "PHOENIX_OPENROUTER_API_KEYS", single: "OPENROUTER_API_KEY" },
+  unorouter: { multi: "PHOENIX_UNOROUTER_API_KEYS", single: "UNOROUTER_API_KEY" },
+}
+
+export function parseKeyList(raw: string | undefined): string[] {
+  if (!raw) return []
+  return raw
+    .split(/[\r\n,]+/)
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0)
+}
+
+export function dedupeKeys(keys: ReadonlyArray<string>): string[] {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const raw of keys) {
+    const key = raw.trim()
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    result.push(key)
+  }
+  return result
+}
+
+export function parseRetryAfterMs(header: string | null | undefined, now = Date.now()): number | undefined {
+  if (!header) return undefined
+  const trimmed = header.trim()
+  if (/^\d+$/.test(trimmed)) {
+    return Math.min(Number(trimmed) * 1000, MAX_RETRY_AFTER_MS)
+  }
+  const timestamp = Date.parse(trimmed)
+  if (!Number.isNaN(timestamp) && timestamp > now) {
+    return Math.min(timestamp - now, MAX_RETRY_AFTER_MS)
+  }
+  return undefined
+}
+
+export function classifyFailure(
+  status: number,
+  retryAfterMs?: number,
+): { readonly reason: KeyCooldown["reason"]; readonly durationMs: number } | undefined {
+  if (status === 429) {
+    return { reason: "rate_limit", durationMs: retryAfterMs ?? RATE_LIMIT_COOLDOWN_MS }
+  }
+  if (status === 402) {
+    return { reason: "depleted", durationMs: DEPLETED_COOLDOWN_MS }
+  }
+  if (status === 401 || status === 403) {
+    return { reason: "unauthorized", durationMs: UNAUTHORIZED_COOLDOWN_MS }
+  }
+  if (status >= 500 && status <= 599) {
+    return { reason: "server_error", durationMs: retryAfterMs ?? SERVER_ERROR_COOLDOWN_MS }
+  }
+  return undefined
+}
+
+export function loadRouterConfigFromDisk(cwd?: string): PhoenixRouterConfig {
+  const candidates = [
+    process.env.PHOENIX_ROUTER_CONFIG,
+    cwd ? path.join(cwd, ".phoenix", "router.json") : undefined,
+    path.join(os.homedir(), ".config", "phoenix", "router.json"),
+  ].filter((entry): entry is string => Boolean(entry))
+
+  for (const filePath of candidates) {
+    try {
+      if (!fs.existsSync(filePath)) continue
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"))
+      if (parsed && typeof parsed === "object") return parsed as PhoenixRouterConfig
+    } catch {
+      continue
+    }
+  }
+  return {}
+}
+
+export class PhoenixKeyPool {
+  private readonly keyCooldowns = new Map<string, KeyCooldown>()
+  private readonly modelCooldowns = new Map<string, KeyCooldown>()
+  private readonly keyCursors = new Map<string, number>()
+  private freeCursor = 0
+  private config: PhoenixRouterConfig
+
+  constructor(initialConfig?: PhoenixRouterConfig) {
+    this.config = initialConfig ?? {}
+  }
+
+  setConfig(next: PhoenixRouterConfig) {
+    this.config = next
+  }
+
+  reloadFromDisk(cwd?: string) {
+    this.config = loadRouterConfigFromDisk(cwd)
+  }
+
+  strategyFor(providerID: string): RoutingStrategy {
+    const providerStrategy = this.config.providers?.[providerID]?.strategy
+    if (providerStrategy === "priority" || providerStrategy === "round-robin") return providerStrategy
+    const envStrategy = process.env.PHOENIX_ROUTING_STRATEGY?.trim().toLowerCase()
+    if (envStrategy === "round-robin" || envStrategy === "priority") return envStrategy
+    if (this.config.strategy === "round-robin" || this.config.strategy === "priority") return this.config.strategy
+    return "priority"
+  }
+
+  freeProviderOrder(): ReadonlyArray<string> {
+    const envOrder = parseKeyList(process.env.PHOENIX_FREE_ORDER)
+    if (envOrder.length > 0) return envOrder
+    if (this.config.freeOrder && this.config.freeOrder.length > 0) return this.config.freeOrder
+    return DEFAULT_FREE_ORDER
+  }
+
+  keysFor(providerID: string, fallbackKey?: string): string[] {
+    const keys: string[] = []
+    const envNames = PROVIDER_ENV_KEYS[providerID]
+    if (envNames) {
+      keys.push(...parseKeyList(process.env[envNames.multi]))
+      const single = process.env[envNames.single]?.trim()
+      if (single) keys.push(single)
+    } else {
+      const dynamicMulti = `PHOENIX_${providerID.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_API_KEYS`
+      keys.push(...parseKeyList(process.env[dynamicMulti]))
+    }
+    const configured = this.config.providers?.[providerID]?.keys
+    if (configured) keys.push(...configured)
+    if (fallbackKey?.trim()) keys.push(fallbackKey.trim())
+    if (providerID === "opencode" && !["1", "true"].includes(process.env.OPENCODE_DISABLE_FREE_MODELS?.toLowerCase() ?? "")) {
+      keys.push("public")
+    }
+    return dedupeKeys(keys)
+  }
+
+  private keyId(providerID: string, key: string) {
+    return `${providerID}::${key}`
+  }
+
+  private modelId(providerID: string, modelID: string) {
+    return `${providerID}/${modelID}`
+  }
+
+  isKeyHealthy(providerID: string, key: string, now = Date.now()): boolean {
+    const cooldown = this.keyCooldowns.get(this.keyId(providerID, key))
+    if (!cooldown) return true
+    if (cooldown.until <= now) {
+      this.keyCooldowns.delete(this.keyId(providerID, key))
+      return true
+    }
+    return false
+  }
+
+  isModelHealthy(providerID: string, modelID: string, now = Date.now()): boolean {
+    const cooldown = this.modelCooldowns.get(this.modelId(providerID, modelID))
+    if (!cooldown) return true
+    if (cooldown.until <= now) {
+      this.modelCooldowns.delete(this.modelId(providerID, modelID))
+      return true
+    }
+    return false
+  }
+
+  markKeyFailed(providerID: string, key: string, status: number, retryAfterMs?: number, now = Date.now()): boolean {
+    const failure = classifyFailure(status, retryAfterMs)
+    if (!failure) return false
+    this.keyCooldowns.set(this.keyId(providerID, key), {
+      until: now + failure.durationMs,
+      reason: failure.reason,
+      status,
+    })
+    return true
+  }
+
+  markModelFailed(
+    providerID: string,
+    modelID: string,
+    status: number,
+    retryAfterMs?: number,
+    now = Date.now(),
+  ): boolean {
+    const failure = classifyFailure(status, retryAfterMs)
+    if (!failure) return false
+    this.modelCooldowns.set(this.modelId(providerID, modelID), {
+      until: now + failure.durationMs,
+      reason: failure.reason,
+      status,
+    })
+    return true
+  }
+
+  selectKey(
+    providerID: string,
+    options?: {
+      readonly fallbackKey?: string
+      readonly exclude?: ReadonlySet<string>
+      readonly now?: number
+      readonly strategy?: RoutingStrategy
+    },
+  ): string | undefined {
+    const now = options?.now ?? Date.now()
+    const keys = this.keysFor(providerID, options?.fallbackKey).filter((key) => !options?.exclude?.has(key))
+    if (keys.length === 0) return undefined
+
+    const healthy = keys.filter((key) => this.isKeyHealthy(providerID, key, now))
+    if (healthy.length === 0) return undefined
+
+    const strategy = options?.strategy ?? this.strategyFor(providerID)
+    if (strategy === "round-robin") {
+      const cursor = this.keyCursors.get(providerID) ?? 0
+      const chosen = healthy[cursor % healthy.length]
+      this.keyCursors.set(providerID, (cursor + 1) % Math.max(healthy.length, 1))
+      return chosen
+    }
+    return healthy[0]
+  }
+
+  selectFreeModel(
+    candidates: ReadonlyArray<FreeModelCandidate>,
+    options?: {
+      readonly requireTools?: boolean
+      readonly now?: number
+      readonly strategy?: RoutingStrategy
+    },
+  ): FreeModelCandidate | undefined {
+    const now = options?.now ?? Date.now()
+    const requireTools = options?.requireTools ?? true
+    const order = this.freeProviderOrder()
+    const orderIndex = (providerID: string) => {
+      const idx = order.indexOf(providerID)
+      return idx === -1 ? order.length : idx
+    }
+
+    const eligible = candidates
+      .filter((item) => (!requireTools || item.tools) && this.isModelHealthy(item.providerID, item.modelID, now))
+      .filter((item) => this.selectKey(item.providerID, { now }) !== undefined)
+      .toSorted((a, b) => {
+        const providerDiff = orderIndex(a.providerID) - orderIndex(b.providerID)
+        if (providerDiff !== 0) return providerDiff
+        return b.context - a.context || a.modelID.localeCompare(b.modelID)
+      })
+
+    if (eligible.length === 0) return undefined
+    const strategy = options?.strategy ?? this.strategyFor("phoenix")
+    if (strategy === "round-robin") {
+      const chosen = eligible[this.freeCursor % eligible.length]
+      this.freeCursor = (this.freeCursor + 1) % eligible.length
+      return chosen
+    }
+    return eligible[0]
+  }
+}
+
+export const sharedPhoenixKeyPool = new PhoenixKeyPool(loadRouterConfigFromDisk())
