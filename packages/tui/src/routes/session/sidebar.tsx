@@ -20,7 +20,9 @@ export function Sidebar(props: { sessionID: string }) {
   return (
     <Show when={session()}>
       <box
-        backgroundColor={theme.background.raised.base}
+        backgroundColor={theme.background.base}
+        border={["left"]}
+        borderColor={theme.border.base}
         width={SESSION_SIDEBAR_WIDTH}
         height="100%"
         paddingTop={1}
@@ -29,6 +31,14 @@ export function Sidebar(props: { sessionID: string }) {
         paddingRight={2}
         position="relative"
       >
+        <box flexShrink={0} flexDirection="row" justifyContent="space-between" paddingBottom={1}>
+          <text fg={theme.text.action.primary.selected} selectable={false}>
+            <b>&gt;_ Phoenix</b>
+          </text>
+          <text fg={theme.text.muted} selectable={false}>
+            context
+          </text>
+        </box>
         <box flexShrink={0} paddingRight={2} paddingBottom={1}>
           <title_shimmer
             fg={theme.text.base}
@@ -37,7 +47,7 @@ export function Sidebar(props: { sessionID: string }) {
               title: withTimestampedFallback(session()),
             }}
             enabled={config.animations ?? true}
-            backdrop={theme.background.raised.base}
+            backdrop={theme.background.base}
             attributes={
               data.session.title.pending(props.sessionID) && config.animations === false
                 ? TextAttributes.DIM
@@ -61,7 +71,7 @@ export function Sidebar(props: { sessionID: string }) {
             width: 1,
             height: "100%",
             trackOptions: {
-              backgroundColor: theme.background.raised.base,
+              backgroundColor: theme.background.base,
               foregroundColor: theme.scrollbar.base,
             },
           }}

@@ -1,5 +1,5 @@
 import { Prompt, type PromptRef } from "../component/prompt"
-import { createEffect, createMemo, createSignal, For, onMount, Show, untrack } from "solid-js"
+import { createEffect, createMemo, createSignal, onMount, Show, untrack } from "solid-js"
 import { Logo } from "../component/logo"
 import { useArgs } from "../context/args"
 import { useRouteData } from "../context/route"
@@ -8,7 +8,7 @@ import { useLocal } from "../context/local"
 import { useEditorContext } from "../context/editor"
 import { useData } from "../context/data"
 import { useLocation } from "../context/location"
-import { Keymap } from "../context/keymap"
+import { useTuiApp } from "../context/runtime"
 import { FormPrompt } from "./session/form"
 import { Slot } from "../plugin/render"
 import { useTerminalDimensions } from "@opentui/solid"
@@ -18,16 +18,9 @@ import { useExit } from "../context/exit"
 import { FadeInText } from "../component/fade-in-text"
 
 const placeholder = {
-  normal: ["Build a feature or fix a bug in Phoenix", "Explain how this codebase is structured", "Run and repair failing tests"],
+  normal: ["Ask Phoenix to do anything", "Explain how this codebase is structured", "Run and repair failing tests"],
   shell: ["ls -la", "git status", "pwd"],
 }
-
-const quickActions = [
-  { label: "/models", hint: "Models", command: "model.list" },
-  { label: "/sessions", hint: "History", command: "session.list" },
-  { label: "/agents", hint: "Agents", command: "agent.list" },
-  { label: "/themes", hint: "Theme", command: "theme.switch" },
-] as const
 
 export function Home() {
   const route = useRouteData("home")
@@ -35,11 +28,11 @@ export function Home() {
   const [ref, setRef] = createSignal<PromptRef | undefined>()
   const [startup, setStartup] = createSignal<string>()
   const args = useArgs()
+  const app = useTuiApp()
   const local = useLocal()
   const editor = useEditorContext()
   const data = useData()
   const location = useLocation()
-  const keymap = Keymap.use()
   const theme = useTheme()
   const dimensions = useTerminalDimensions()
   const [logoWidth, setLogoWidth] = createSignal(0)
@@ -50,7 +43,7 @@ export function Home() {
     const loc = currentLocation()
     const dir = loc.directory.split(/[\\/]/).filter(Boolean).slice(-2).join("/") || loc.directory
     const branch = data.location.vcs.info(loc)?.branch.current
-    return branch ? `${dir} · ${branch}` : dir
+    return branch ? `~/${dir} · ${branch}` : `~/${dir}`
   })
   let sent = false
 
@@ -99,39 +92,34 @@ export function Home() {
 
   return (
     <>
-      <Show when={dimensions().width >= 50 && dimensions().height >= 16}>
-        <box
-          width="100%"
-          flexShrink={0}
-          flexDirection="row"
-          justifyContent="space-between"
-          alignItems="center"
-          paddingLeft={2}
-          paddingRight={2}
-          paddingTop={1}
-          paddingBottom={0}
-        >
-          <box flexDirection="row" gap={1} flexShrink={0}>
+      <Show when={dimensions().height >= 14}>
+        <box width="100%" flexShrink={0} paddingLeft={2} paddingRight={2} paddingTop={1} paddingBottom={0}>
+          <box flexDirection="row" gap={1}>
             <text fg={theme.text.action.primary.selected} selectable={false}>
-              <b>▲ PHOENIX</b>
+              <b>&gt;_</b>
+            </text>
+            <text fg={theme.text.base} selectable={false}>
+              <b>Phoenix</b>
             </text>
             <text fg={theme.text.muted} selectable={false}>
-              workspace
+              (v{app.version})
             </text>
           </box>
-          <text fg={theme.text.muted} selectable={false}>
-            {workspaceLabel()}
-          </text>
+          <box paddingLeft={3}>
+            <text fg={theme.text.muted} selectable={false}>
+              {workspaceLabel()}
+            </text>
+          </box>
         </box>
       </Show>
       <box
         flexGrow={1}
+        minHeight={0}
         alignItems="center"
+        justifyContent="center"
         paddingLeft={dimensions().width < 44 ? 1 : 2}
         paddingRight={dimensions().width < 44 ? 1 : 2}
       >
-        <box flexGrow={1} minHeight={0} />
-        <box height={2} minHeight={0} flexShrink={1} />
         <box
           flexShrink={0}
           onSizeChange={function () {
@@ -140,43 +128,19 @@ export function Home() {
         >
           <Logo />
         </box>
-        <Show when={dimensions().height >= 16 && dimensions().width >= 44}>
-          <box flexShrink={0} paddingTop={1}>
-            <text fg={theme.text.muted} selectable={false}>
-              <span style={{ fg: theme.text.action.primary.selected }}>◆</span> Rise &amp; ship faster · AI coding workspace
-            </text>
-          </box>
-        </Show>
-        <box height={1} flexShrink={0} />
         <UpdateNotification width={logoWidth()} />
-        <box
-          width="100%"
-          maxWidth={78}
-          zIndex={1000}
-          paddingTop={1}
-          flexShrink={0}
-          position="relative"
-          border={["top"]}
-          borderColor={theme.text.action.primary.selected}
-        >
+      </box>
+      <box
+        width="100%"
+        flexShrink={0}
+        zIndex={1000}
+        paddingLeft={dimensions().width < 44 ? 1 : 2}
+        paddingRight={dimensions().width < 44 ? 1 : 2}
+        paddingBottom={1}
+      >
+        <box width="100%" position="relative">
           <Prompt ref={bind} placeholders={placeholder} disabled={forms().length > 0} />
         </box>
-        <Show when={dimensions().height >= 18 && dimensions().width >= 56}>
-          <box
-            width="100%"
-            maxWidth={78}
-            flexDirection="row"
-            justifyContent="center"
-            gap={2}
-            paddingTop={1}
-            flexShrink={0}
-          >
-            <For each={quickActions}>
-              {(item) => <QuickActionChip label={item.label} hint={item.hint} onPress={() => keymap.dispatch(item.command)} />}
-            </For>
-          </box>
-        </Show>
-        <box flexGrow={1} minHeight={0} />
       </box>
       <box width="100%" flexShrink={0}>
         <Slot path="home.footer" />
@@ -194,31 +158,6 @@ export function Home() {
         }}
       </Show>
     </>
-  )
-}
-
-function QuickActionChip(props: { label: string; hint: string; onPress: () => void }) {
-  const theme = useTheme()
-  const [hovered, setHovered] = createSignal(false)
-
-  return (
-    <box
-      flexDirection="row"
-      gap={1}
-      paddingLeft={1}
-      paddingRight={1}
-      backgroundColor={hovered() ? theme.background.action.primary.hovered : theme.background.raised.base}
-      onMouseOver={() => setHovered(true)}
-      onMouseOut={() => setHovered(false)}
-      onMouseUp={() => props.onPress()}
-    >
-      <text fg={theme.text.action.primary.selected} selectable={false}>
-        {props.label}
-      </text>
-      <text fg={hovered() ? theme.text.base : theme.text.muted} selectable={false}>
-        {props.hint}
-      </text>
-    </box>
   )
 }
 

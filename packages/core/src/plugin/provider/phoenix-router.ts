@@ -125,6 +125,7 @@ export const PhoenixRouterPlugin = define({
 
     yield* ctx.session.hook("experimental.model.resolve", (event: SessionModelResolve) =>
       Effect.sync(() => {
+        sharedPhoenixKeyPool.reloadFromDisk()
         if (event.model.providerID !== phoenixProviderID) {
           autoFreeSessions.delete(event.sessionID)
           return
@@ -143,6 +144,7 @@ export const PhoenixRouterPlugin = define({
 
     yield* ctx.session.hook("model.request", (event: SessionModelRequest) =>
       Effect.sync(() => {
+        sharedPhoenixKeyPool.reloadFromDisk()
         const keys = sharedPhoenixKeyPool.keysFor(event.model.providerID)
         if (keys.length === 0) return
         const selected = sharedPhoenixKeyPool.selectKey(event.model.providerID)
@@ -165,7 +167,12 @@ export const PhoenixRouterPlugin = define({
         }
 
         const isFailoverStatus = status === 429 || status === 402 || status === 401 || status === 403 || status >= 500
-        if (!isFailoverStatus) return
+        if (!isFailoverStatus) {
+          if (status === 404 || status === 400) {
+            sharedPhoenixKeyPool.markModelUnavailable(event.model.providerID, event.model.id, status)
+          }
+          return
+        }
 
         let nextKey = sharedPhoenixKeyPool.selectKey(event.model.providerID, { exclude: tried })
         if (!nextKey) {

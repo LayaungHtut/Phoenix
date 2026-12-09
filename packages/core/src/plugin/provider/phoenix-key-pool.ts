@@ -18,7 +18,7 @@ export interface PhoenixRouterConfig {
 
 export interface KeyCooldown {
   readonly until: number
-  readonly reason: "rate_limit" | "depleted" | "unauthorized" | "server_error"
+  readonly reason: "rate_limit" | "depleted" | "unauthorized" | "server_error" | "unavailable"
   readonly status: number
 }
 
@@ -34,6 +34,7 @@ const RATE_LIMIT_COOLDOWN_MS = 60_000
 const DEPLETED_COOLDOWN_MS = 24 * 60 * 60 * 1000
 const UNAUTHORIZED_COOLDOWN_MS = 60 * 60 * 1000
 const SERVER_ERROR_COOLDOWN_MS = 30_000
+const UNAVAILABLE_COOLDOWN_MS = 10 * 60 * 1000
 const MAX_RETRY_AFTER_MS = 15 * 60 * 1000
 
 const PROVIDER_ENV_KEYS: Readonly<Record<string, { readonly multi: string; readonly single: string }>> = {
@@ -94,7 +95,69 @@ export function classifyFailure(
   return undefined
 }
 
+function parseDotEnvFile(filePath: string): Record<string, string> {
+  if (!fs.existsSync(filePath)) return {}
+  const entries: Record<string, string> = {}
+  const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/)
+  for (const rawLine of lines) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith("#")) continue
+    const eq = line.indexOf("=")
+    if (eq <= 0) continue
+    const key = line.slice(0, eq).trim()
+    const rawValue = line.slice(eq + 1).trim()
+    const unquoted =
+      (rawValue.startsWith('"') && rawValue.endsWith('"')) || (rawValue.startsWith("'") && rawValue.endsWith("'"))
+        ? rawValue.slice(1, -1)
+        : rawValue
+    if (key && unquoted) entries[key] = unquoted
+  }
+  return entries
+}
+
+function loadDotEnvConfig(cwd?: string): PhoenixRouterConfig {
+  const repoRoot = path.resolve(import.meta.dir, "../../../../..")
+  const candidates = [
+    cwd ? path.join(cwd, ".env") : undefined,
+    path.join(process.cwd(), ".env"),
+    path.join(repoRoot, ".env"),
+    path.join(os.homedir(), ".config", "phoenix", ".env"),
+  ].filter((entry): entry is string => Boolean(entry))
+
+  const merged: Record<string, string> = {}
+  for (const filePath of [...new Set(candidates)]) {
+    try {
+      const parsed = parseDotEnvFile(filePath)
+      for (const [k, v] of Object.entries(parsed)) {
+        if (!(k in merged)) merged[k] = v
+      }
+    } catch {
+      continue
+    }
+  }
+
+  const providers: Record<string, ProviderPoolConfig> = {}
+  for (const [providerID, envNames] of Object.entries(PROVIDER_ENV_KEYS)) {
+    const keys = dedupeKeys([
+      ...parseKeyList(merged[envNames.multi]),
+      ...(merged[envNames.single] ? [merged[envNames.single]] : []),
+    ])
+    if (keys.length > 0) providers[providerID] = { keys }
+  }
+
+  const rawStrategy = merged.PHOENIX_ROUTING_STRATEGY?.trim().toLowerCase()
+  const strategy = rawStrategy === "round-robin" || rawStrategy === "priority" ? rawStrategy : undefined
+  const freeOrder = parseKeyList(merged.PHOENIX_FREE_ORDER)
+
+  return {
+    ...(strategy ? { strategy } : {}),
+    ...(freeOrder.length > 0 ? { freeOrder } : {}),
+    ...(Object.keys(providers).length > 0 ? { providers } : {}),
+  }
+}
+
 export function loadRouterConfigFromDisk(cwd?: string): PhoenixRouterConfig {
+  const envConfig = loadDotEnvConfig(cwd)
   const candidates = [
     process.env.PHOENIX_ROUTER_CONFIG,
     cwd ? path.join(cwd, ".phoenix", "router.json") : undefined,
@@ -105,12 +168,28 @@ export function loadRouterConfigFromDisk(cwd?: string): PhoenixRouterConfig {
     try {
       if (!fs.existsSync(filePath)) continue
       const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"))
-      if (parsed && typeof parsed === "object") return parsed as PhoenixRouterConfig
+      if (parsed && typeof parsed === "object") {
+        const disk = parsed as PhoenixRouterConfig
+        const mergedProviders: Record<string, ProviderPoolConfig> = { ...envConfig.providers }
+        for (const [providerID, pool] of Object.entries(disk.providers ?? {})) {
+          const existing = mergedProviders[providerID]
+          mergedProviders[providerID] = {
+            ...existing,
+            ...pool,
+            keys: dedupeKeys([...(pool.keys ?? []), ...(existing?.keys ?? [])]),
+          }
+        }
+        return {
+          ...envConfig,
+          ...disk,
+          providers: mergedProviders,
+        }
+      }
     } catch {
       continue
     }
   }
-  return {}
+  return envConfig
 }
 
 export class PhoenixKeyPool {
@@ -222,6 +301,14 @@ export class PhoenixKeyPool {
       status,
     })
     return true
+  }
+
+  markModelUnavailable(providerID: string, modelID: string, status: number, now = Date.now()): void {
+    this.modelCooldowns.set(this.modelId(providerID, modelID), {
+      until: now + UNAVAILABLE_COOLDOWN_MS,
+      reason: "unavailable",
+      status,
+    })
   }
 
   selectKey(

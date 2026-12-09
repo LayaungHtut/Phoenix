@@ -1,6 +1,6 @@
 import {
   measureEditText,
-  type RGBA,
+  TextAttributes,
   type BoxRenderable,
   type TextareaRenderable,
   type ScrollBoxRenderable,
@@ -18,7 +18,6 @@ import {
   Index,
   Show,
   createSignal,
-  type JSX,
 } from "solid-js"
 import { createStore } from "solid-js/store"
 import { useEditorContext } from "../../context/editor"
@@ -26,10 +25,9 @@ import { useClient } from "../../context/client"
 import { useData } from "../../context/data"
 import { getScrollAcceleration } from "../../util/scroll"
 import { useTuiPaths } from "../../context/runtime"
-import { useConfig, useNewDesigns } from "../../config"
+import { useConfig } from "../../config"
 import { useLocation } from "../../context/location"
 import { useTheme } from "../../context/theme"
-import { SplitBorder } from "../../ui/border"
 import { useRenderer, useTerminalDimensions } from "@opentui/solid"
 import { Locale } from "../../util/locale"
 import type { ChipData, PromptInfo, PromptPartRef } from "../../prompt/history"
@@ -99,7 +97,6 @@ export function Autocomplete(props: {
   const dimensions = useTerminalDimensions()
   const frecency = useFrecency()
   const config = useConfig().data
-  const newDesigns = useNewDesigns()
   const paths = useTuiPaths()
   const location = useLocation()
   const [store, setStore] = createStore({
@@ -840,9 +837,9 @@ export function Autocomplete(props: {
 
   const height = createMemo(() => {
     const count = options().length || 1
-    if (!store.visible) return Math.min(10, count)
+    if (!store.visible) return Math.min(8, count)
     positionTick()
-    return Math.min(10, count, Math.max(1, props.anchor().y))
+    return Math.min(8, count, Math.max(1, props.anchor().y - 1))
   })
 
   let scroll: ScrollBoxRenderable | undefined
@@ -861,25 +858,30 @@ export function Autocomplete(props: {
     return "No matching files, agents, or references"
   })
   const emptyError = createMemo(() => store.visible === "reference" && !files.loading && visibleFiles().failed)
-  // The scrollbox paints this under the classic design; new designs paint it per row.
-  const rowBackground = () => (newDesigns() ? theme.background.raised.high : undefined)
   const labels = {
     skill: "skill",
     agent: "agent",
     reference: "reference",
   }
+  const commandColumnWidth = createMemo(() => {
+    const total = position().width
+    if (store.visible !== "command") return undefined
+    if (total < 44) return Math.max(12, Math.floor(total * 0.4))
+    const widest = options().reduce((max, item) => Math.max(max, stringWidth(item.display)), 0)
+    const ideal = Math.max(22, widest + 4)
+    return Math.min(ideal, Math.floor(total * 0.42))
+  })
 
   return (
     <box
       visible={store.visible !== false}
       position="absolute"
-      top={position().y - height()}
+      top={position().y - height() - 1}
       left={position().x}
       width={position().width}
       zIndex={100}
-      {...SplitBorder}
-      // Under new designs each row draws its own left rail so the selected row can show the selection bar.
-      border={newDesigns() ? ["right"] : SplitBorder.border}
+      backgroundColor={theme.background.base}
+      border={["bottom"]}
       borderColor={theme.border.base}
     >
       <scrollbox
@@ -888,8 +890,7 @@ export function Autocomplete(props: {
           scroll = r
           scroll.verticalScrollBar.on("change", syncSelectionWindow)
         }}
-        // Under new designs rows paint the background themselves so the rail cell stays transparent like the border.
-        backgroundColor={newDesigns() ? undefined : theme.background.raised.high}
+        backgroundColor={theme.background.base}
         height={height()}
         scrollbarOptions={{ visible: false }}
         scrollAcceleration={scrollAcceleration()}
@@ -897,22 +898,11 @@ export function Autocomplete(props: {
         <Index
           each={store.visible ? options() : []}
           fallback={
-            <AutocompleteRail enabled={newDesigns()}>
-              <box
-                paddingLeft={1}
-                paddingRight={1}
-                flexGrow={newDesigns() ? 1 : undefined}
-                backgroundColor={rowBackground()}
-              >
-                {/* Under new designs the 1-row popup keeps the message on one line, so it never scrolls past the rail. */}
-                <text
-                  fg={emptyError() ? theme.text.feedback.error.base : theme.text.muted}
-                  wrapMode={newDesigns() ? "none" : undefined}
-                >
-                  {newDesigns() ? Locale.truncate(emptyMessage(), Math.max(1, position().width - 4)) : emptyMessage()}
-                </text>
-              </box>
-            </AutocompleteRail>
+            <box paddingLeft={3} paddingRight={1}>
+              <text fg={emptyError() ? theme.text.feedback.error.base : theme.text.muted} wrapMode="none">
+                {Locale.truncate(emptyMessage(), Math.max(1, position().width - 4))}
+              </text>
+            </box>
           }
         >
           {(option, index) => {
@@ -921,99 +911,90 @@ export function Autocomplete(props: {
               const kind = option().kind
               return kind ? labels[kind] : undefined
             }
-            const contentWidth = () => {
-              const text = label()
-              return Math.max(1, position().width - 4 - (text ? stringWidth(text) + 2 : 0))
-            }
+            const selected = () => index === store.selected
             const confirmingAction = () => {
               const action = destructive()
               return action !== undefined && action.id === confirming()
             }
+            const colWidth = () => commandColumnWidth()
+            const primaryWidth = () => {
+              const col = colWidth()
+              if (col !== undefined) return Math.max(1, col - 2)
+              const text = label()
+              return Math.max(1, position().width - 6 - (text ? stringWidth(text) + 2 : 0))
+            }
+            const descWidth = () => {
+              const col = colWidth()
+              const text = label()
+              const labelSpace = text ? stringWidth(text) + 2 : 0
+              if (col !== undefined) return Math.max(1, position().width - col - 4 - labelSpace)
+              return Math.max(1, position().width - stringWidth(option().display) - 7 - labelSpace)
+            }
+            const rowFg = () => {
+              if (confirmingAction()) return theme.text.feedback.error.base
+              if (selected()) return theme.text.action.primary.selected
+              return store.visible === "command" ? theme.text.muted : theme.text.base
+            }
+            const descFg = () => (selected() ? theme.text.action.primary.selected : theme.text.muted)
+
             return (
-              <AutocompleteRail
-                enabled={newDesigns()}
-                color={
-                  confirmingAction()
-                    ? theme.text.feedback.error.base
-                    : index === store.selected
-                      ? theme.text.formfield.focused
-                      : undefined
-                }
+              <box
+                paddingLeft={1}
+                paddingRight={1}
+                width="100%"
+                flexDirection="row"
+                onMouseMove={() => moveTo(index)}
+                onMouseDown={() => moveTo(index)}
+                onMouseUp={() => select()}
               >
-                <box
-                  paddingLeft={1}
-                  paddingRight={1}
-                  flexGrow={newDesigns() ? 1 : undefined}
-                  backgroundColor={
-                    confirmingAction()
-                      ? theme.background.action.destructive.focused
-                      : index === store.selected
-                        ? theme.background.action.primary.focused
-                        : rowBackground()
-                  }
-                  flexDirection="row"
-                  onMouseMove={() => moveTo(index)}
-                  onMouseDown={() => moveTo(index)}
-                  onMouseUp={() => select()}
+                <text
+                  width={2}
+                  flexShrink={0}
+                  fg={confirmingAction() ? theme.text.feedback.error.base : theme.text.action.primary.selected}
+                  attributes={selected() ? TextAttributes.BOLD : undefined}
+                  selectable={false}
                 >
+                  {selected() ? "> " : "  "}
+                </text>
+                <box width={colWidth()} flexShrink={0}>
                   <text
-                    fg={
-                      confirmingAction()
-                        ? theme.text.action.destructive.focused
-                        : index === store.selected
-                          ? theme.text.action.primary.focused
-                          : theme.text.base
-                    }
-                    flexShrink={0}
+                    fg={rowFg()}
+                    attributes={selected() ? TextAttributes.BOLD : undefined}
                     wrapMode="none"
+                    selectable={false}
                   >
                     {Locale.truncateMiddle(
                       confirmingAction() ? (destructive()?.confirm ?? "") : option().display,
-                      contentWidth(),
+                      primaryWidth(),
                     )}
                   </text>
-                  <Show when={!confirmingAction() && option().description}>
-                    <text
-                      fg={index === store.selected ? theme.text.action.primary.focused : theme.text.muted}
-                      wrapMode="none"
-                      flexShrink={1}
-                      minWidth={0}
-                    >
-                      {" " + option().description?.replace(/\s+/g, " ").trim()}
-                    </text>
-                  </Show>
-                  <Show when={!confirmingAction() && label()}>
-                    <box flexGrow={1} minWidth={2} />
-                    <text
-                      flexShrink={0}
-                      fg={index === store.selected ? theme.text.action.primary.focused : theme.text.muted}
-                    >
-                      {label()}
-                    </text>
-                  </Show>
                 </box>
-              </AutocompleteRail>
+                <Show when={!confirmingAction() && option().description}>
+                  <text
+                    fg={descFg()}
+                    attributes={selected() ? TextAttributes.BOLD : undefined}
+                    wrapMode="none"
+                    flexGrow={1}
+                    flexShrink={1}
+                    minWidth={0}
+                    selectable={false}
+                  >
+                    {(colWidth() === undefined ? "  " : "") +
+                      Locale.truncate(option().description?.replace(/\s+/g, " ").trim() ?? "", descWidth())}
+                  </text>
+                </Show>
+                <Show when={!confirmingAction() && label()}>
+                  <box flexGrow={option().description ? 0 : 1} minWidth={2} />
+                  <text flexShrink={0} fg={descFg()} selectable={false}>
+                    {label()}
+                  </text>
+                </Show>
+              </box>
             )
           }}
         </Index>
       </scrollbox>
     </box>
-  )
-}
-
-// Under new designs the popup's left border is drawn per row, so the selected row's segment
-// becomes the selection bar, matching dialog rows. `color` overrides the border color.
-function AutocompleteRail(props: { enabled: boolean; color?: RGBA; children: JSX.Element }) {
-  const theme = useTheme()
-  return (
-    <Show when={props.enabled} fallback={props.children}>
-      <box flexDirection="row">
-        <text width={1} flexShrink={0} fg={props.color ?? theme.border.base}>
-          ┃
-        </text>
-        {props.children}
-      </box>
-    </Show>
   )
 }
 

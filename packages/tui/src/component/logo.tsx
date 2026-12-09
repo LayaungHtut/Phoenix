@@ -1,102 +1,118 @@
 import { RGBA, TextAttributes } from "@opentui/core"
-import { For, type JSX } from "solid-js"
-import { useTerminalDimensions } from "@opentui/solid"
+import { createMemo, createSignal, For } from "solid-js"
+import { onAnimationTick, useTerminalDimensions } from "@opentui/solid"
+import { useConfig } from "../config"
 import { useTheme } from "../context/theme"
 import { tint } from "../theme/color"
-import { emblem, go, logo } from "../logo"
+import { emblem, emblemFrames, emblemLarge, go, wordmark } from "../logo"
 
 export function Logo() {
   const theme = useTheme()
+  const config = useConfig().data
   const dimensions = useTerminalDimensions()
+  const [replayFrame, setReplayFrame] = createSignal<number | undefined>(undefined)
 
-  const renderLine = (line: string, fg: RGBA, bold: boolean, accent?: RGBA): JSX.Element[] => {
-    const shadow = tint(theme.background.base, accent ?? fg, accent ? 0.32 : 0.25)
-    const attrs = bold ? TextAttributes.BOLD : undefined
-    return Array.from(line).map((char) => {
-      if (char === "_") {
-        return (
-          <text fg={fg} bg={shadow} attributes={attrs} selectable={false}>
-            {" "}
-          </text>
-        )
-      }
-      if (char === "^") {
-        return (
-          <text fg={fg} bg={shadow} attributes={attrs} selectable={false}>
-            ▀
-          </text>
-        )
-      }
-      if (char === "~") {
-        return (
-          <text fg={shadow} attributes={attrs} selectable={false}>
-            ▀
-          </text>
-        )
-      }
-      if (char === ",") {
-        return (
-          <text fg={shadow} attributes={attrs} selectable={false}>
-            ▄
-          </text>
-        )
-      }
-      return (
-        <text fg={fg} attributes={attrs} selectable={false}>
-          {char}
-        </text>
-      )
-    })
+  onAnimationTick(
+    () => ((config.animations ?? true) && replayFrame() !== undefined ? 1000 / 100 : undefined),
+    (_deltaTime, ticks) => {
+      setReplayFrame((current) => {
+        if (current === undefined) return undefined
+        const next = current + ticks
+        if (next >= emblemFrames.length) return undefined
+        return next
+      })
+    },
+  )
+
+  const activeEmblem = createMemo(() => {
+    const frame = replayFrame()
+    if (frame !== undefined) return emblemFrames[frame]
+    return emblemLarge
+  })
+
+  const emberLineColor = (index: number, total: number): RGBA => {
+    const primary = theme.text.action.primary.selected
+    const bright = theme.text.base
+    const ratio = total <= 1 ? 0 : index / (total - 1)
+    if (ratio < 0.35) return tint(primary, bright, 0.35)
+    if (ratio < 0.7) return primary
+    return tint(theme.background.base, primary, 0.72)
+  }
+
+  const triggerReplay = () => {
+    if (!(config.animations ?? true)) return
+    setReplayFrame(0)
   }
 
   return (
-    <box alignItems="center">
+    <box alignItems="center" onMouseUp={triggerReplay}>
       {dimensions().height < 12 ? null : dimensions().width < 22 ? (
         <box alignItems="center">
           <For each={go.right.slice(1)}>
-            {(line) => <box flexDirection="row">{renderLine(line, theme.text.action.primary.selected, true)}</box>}
-          </For>
-        </box>
-      ) : dimensions().width < 56 ? (
-        <box alignItems="center" gap={0}>
-          <For each={emblem}>
-            {(line) => <box flexDirection="row">{renderLine(line, theme.text.action.primary.selected, true)}</box>}
-          </For>
-          <For each={logo.left.slice(1)}>
-            {(line) => (
-              <box flexDirection="row">
-                {renderLine(line, theme.text.action.primary.selected, false, theme.text.action.primary.selected)}
-              </box>
+            {(line, index) => (
+              <text fg={emberLineColor(index(), 3)} attributes={TextAttributes.BOLD} selectable={false}>
+                {line}
+              </text>
             )}
           </For>
-          <For each={logo.right}>
-            {(line) => (
-              <box flexDirection="row">
-                {renderLine(line, theme.text.base, true, theme.text.action.primary.selected)}
-              </box>
+        </box>
+      ) : dimensions().width < 58 ? (
+        <box alignItems="center" gap={0}>
+          <For each={emblem}>
+            {(line, index) => (
+              <text fg={emberLineColor(index(), emblem.length)} attributes={TextAttributes.BOLD} selectable={false}>
+                {line}
+              </text>
+            )}
+          </For>
+          <box height={1} />
+          <For each={wordmark}>
+            {(line, index) => (
+              <text
+                fg={index() === 0 ? theme.text.base : emberLineColor(index(), wordmark.length)}
+                attributes={TextAttributes.BOLD}
+                selectable={false}
+              >
+                {line}
+              </text>
             )}
           </For>
         </box>
       ) : (
         <box flexDirection="row" alignItems="center" gap={2}>
-          <box flexShrink={0}>
-            <For each={emblem}>
-              {(line) => <box flexDirection="row">{renderLine(line, theme.text.action.primary.selected, true)}</box>}
-            </For>
-          </box>
-          <box flexShrink={0}>
-            <For each={logo.left}>
+          <box flexShrink={0} alignItems="center">
+            <For each={activeEmblem()}>
               {(line, index) => (
-                <box flexDirection="row" gap={1}>
-                  <box flexDirection="row">
-                    {renderLine(line, theme.text.action.primary.selected, true, theme.text.action.primary.selected)}
-                  </box>
-                  <box flexDirection="row">
-                    {renderLine(logo.right[index()], theme.text.base, true, theme.text.action.primary.selected)}
-                  </box>
-                </box>
+                <text
+                  fg={emberLineColor(index(), activeEmblem().length)}
+                  attributes={TextAttributes.BOLD}
+                  selectable={false}
+                >
+                  {line}
+                </text>
               )}
             </For>
+          </box>
+          <box flexShrink={0} flexDirection="column" gap={0}>
+            <For each={wordmark}>
+              {(line, index) => (
+                <text
+                  fg={index() === 0 ? theme.text.base : emberLineColor(index(), wordmark.length)}
+                  attributes={TextAttributes.BOLD}
+                  selectable={false}
+                >
+                  {line}
+                </text>
+              )}
+            </For>
+            <box flexDirection="row" gap={1} paddingTop={1}>
+              <text fg={theme.text.action.primary.selected} selectable={false}>
+                ━━━━━━━━━━
+              </text>
+              <text fg={theme.text.muted} selectable={false}>
+                PHOENIX CODING AGENT
+              </text>
+            </box>
           </box>
         </box>
       )}

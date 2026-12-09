@@ -76,14 +76,26 @@ function Plugins(props: { context: Plugin.Context }) {
 
 function View(props: { context: Plugin.Context }) {
   const dimensions = useTerminalDimensions()
-  const visibility = createMemo(() => homeFooterVisibility(dimensions().width))
+  const plugins = usePlugin()
+  const mcpFailed = createMemo(
+    () =>
+      (props.context.data.location.mcp.server.list(props.context.location) ?? []).filter(
+        (item) => item.status.status === "failed",
+      ).length,
+  )
+  const pluginsFailed = createMemo(
+    () =>
+      plugins.list().filter((item) => item.status === "failed").length +
+      plugins.server().filter((item) => item.state.status === "failed").length,
+  )
+  const hasFailures = createMemo(() => mcpFailed() > 0 || pluginsFailed() > 0)
 
   return (
-    <Show when={dimensions().height >= 14 && dimensions().width >= 44}>
+    <Show when={hasFailures() && dimensions().height >= 14 && dimensions().width >= 44}>
       <box
         width="100%"
-        paddingTop={dimensions().height < 16 ? 0 : 1}
-        paddingBottom={dimensions().height < 16 ? 0 : 1}
+        paddingTop={0}
+        paddingBottom={0}
         paddingLeft={2}
         paddingRight={2}
         flexDirection="row"
@@ -93,13 +105,6 @@ function View(props: { context: Plugin.Context }) {
         <Mcp context={props.context} />
         <Plugins context={props.context} />
         <Slot path="home.footer.status" />
-        <box flexGrow={1} />
-        <Show when={visibility().version}>
-          <box flexShrink={0} flexDirection="row" gap={1}>
-            <text fg={props.context.theme.text.action.primary.selected}>▲</text>
-            <text fg={props.context.theme.text.muted}>Phoenix {props.context.app.version}</text>
-          </box>
-        </Show>
       </box>
     </Show>
   )
