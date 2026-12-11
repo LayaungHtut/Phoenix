@@ -73,6 +73,7 @@ export const UnorouterPlugin = define({
       active: ctx.integration.connection.active(integrationID),
       reload: ctx.provider.reload(),
       load: Effect.fn("UnorouterPlugin.load")(function* (_, options) {
+        sharedPhoenixKeyPool.reloadFromDisk(ctx.location.directory)
         const { connection, credential } = yield* activeCredential(ctx, integrationID)
         const storedKey = credential?.type === "key" ? credential.key : undefined
         const apiKey = sharedPhoenixKeyPool.selectKey("unorouter", { fallbackKey: storedKey })
@@ -90,6 +91,7 @@ export const UnorouterPlugin = define({
     })
 
     yield* ctx.provider.transform((providers) => {
+      sharedPhoenixKeyPool.reloadFromDisk(ctx.location.directory)
       const apiKey = sharedPhoenixKeyPool.selectKey("unorouter")
       if (!apiKey && discovered.current.length === 0) return
 
@@ -141,10 +143,11 @@ function fetchUnorouterModels(http: HttpClient.HttpClient, baseURL: string, apiK
         response.data.flatMap((raw) => {
           const parsed = Option.getOrUndefined(decodeModel(raw))
           if (!parsed) return []
-          const free =
-            parsed.id.endsWith(":free") ||
-            parsed.id.toLowerCase().includes("free") ||
-            (isZeroCost(parsed.pricing?.prompt) && isZeroCost(parsed.pricing?.completion))
+          const hasPricing =
+            parsed.pricing?.prompt !== undefined || parsed.pricing?.completion !== undefined
+          const free = hasPricing
+            ? isZeroCost(parsed.pricing?.prompt) && isZeroCost(parsed.pricing?.completion)
+            : parsed.id.endsWith(":free")
           return [
             {
               id: parsed.id,

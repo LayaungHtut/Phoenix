@@ -1,7 +1,7 @@
 import { define } from "@opencode/plugin/effect/plugin"
 import type {
+  SessionHttpRequest,
   SessionHttpResponse,
-  SessionModelRequest,
   SessionModelResolve,
   SessionRetry,
 } from "@opencode/plugin/effect/session"
@@ -11,6 +11,7 @@ import { Model } from "../../model.js"
 import { Provider } from "../../provider.js"
 import type { PluginInternal } from "../internal.js"
 import {
+  AUTO_FREE_PROVIDERS,
   type FreeModelCandidate,
   parseRetryAfterMs,
   sharedPhoenixKeyPool,
@@ -19,13 +20,28 @@ import {
 const phoenixProviderID = Provider.ID.phoenix
 const autoFreeModelID = Model.ID.make("auto-free")
 
-function isFreeModel(model: { readonly id: string; readonly cost: ReadonlyArray<{ readonly input: number }> }): boolean {
-  if (model.id.endsWith(":free")) return true
-  if (model.cost.length === 0) return false
-  return !model.cost.some((entry) => entry.input > 0)
+function isFreeModel(model: {
+  readonly id: string
+  readonly type?: string
+  readonly cost: ReadonlyArray<{
+    readonly input: number
+    readonly output: number
+    readonly cache: { readonly read: number; readonly write: number }
+  }>
+}): boolean {
+  if ((model.type ?? "chat") !== "chat") return false
+  const hasPaidCost = model.cost.some(
+    (entry) => entry.input > 0 || entry.output > 0 || entry.cache.read > 0 || entry.cache.write > 0,
+  )
+  if (hasPaidCost) return false
+  if (model.cost.length > 0) return true
+  return model.id.endsWith(":free")
 }
 
-function authHeaderForRequest(headers: Headers | Record<string, string>, url?: string): "x-api-key" | "x-goog-api-key" | "authorization" {
+function authHeaderForRequest(
+  headers: Headers | Record<string, string>,
+  url?: string,
+): "x-api-key" | "x-goog-api-key" | "api-key" | "authorization" {
   const has = (name: string) =>
     headers instanceof Headers
       ? headers.has(name)
@@ -33,14 +49,17 @@ function authHeaderForRequest(headers: Headers | Record<string, string>, url?: s
 
   if (has("x-api-key") || url?.includes("/anthropic")) return "x-api-key"
   if (has("x-goog-api-key") || url?.includes("/google")) return "x-goog-api-key"
+  if (has("api-key")) return "api-key"
   return "authorization"
 }
 
 function readAuthKey(headers: Headers): string | undefined {
-  const apiKey = headers.get("x-api-key")
-  if (apiKey) return apiKey.trim()
+  const xApiKey = headers.get("x-api-key")
+  if (xApiKey) return xApiKey.trim()
   const googKey = headers.get("x-goog-api-key")
   if (googKey) return googKey.trim()
+  const apiKey = headers.get("api-key")
+  if (apiKey) return apiKey.trim()
   const auth = headers.get("authorization")
   if (auth?.toLowerCase().startsWith("bearer ")) return auth.slice(7).trim()
   return undefined
@@ -55,28 +74,35 @@ function applyAuthKey(headers: Headers, key: string, url?: string) {
   headers.set(headerName, key)
 }
 
-function setHeaderCaseInsensitive(headers: Record<string, string>, key: string, url?: string) {
-  const headerName = authHeaderForRequest(headers, url)
-  const targetLower = headerName.toLowerCase()
-  for (const existing of Object.keys(headers)) {
-    if (existing.toLowerCase() === targetLower) delete headers[existing]
-  }
-  if (headerName === "authorization") {
-    headers.Authorization = `Bearer ${key}`
-    return
-  }
-  headers[headerName] = key
-}
-
 export const PhoenixRouterPlugin = define({
   id: "phoenix.provider.router",
   effect: Effect.fn(function* (ctx) {
-    sharedPhoenixKeyPool.reloadFromDisk()
+    sharedPhoenixKeyPool.reloadFromDisk(ctx.location.directory)
 
     let freeCandidates: FreeModelCandidate[] = []
     const autoFreeSessions = new Set<string>()
 
     yield* ctx.provider.transform((providers) => {
+      sharedPhoenixKeyPool.reloadFromDisk(ctx.location.directory)
+
+      for (const configuredID of sharedPhoenixKeyPool.configuredProviderIDs()) {
+        const id = Provider.ID.make(configuredID)
+        const existing = providers.get(id)
+        if (!existing || existing.provider.activation === "disabled") continue
+        const key = sharedPhoenixKeyPool.configuredKeysFor(configuredID)[0]
+        if (!key) continue
+        providers.update(id, (provider) => {
+          provider.activation = "enabled"
+          const currentKey = provider.settings?.apiKey
+          if (!currentKey || currentKey === "public") {
+            provider.settings = {
+              ...provider.settings,
+              apiKey: key,
+            }
+          }
+        })
+      }
+
       providers.update(phoenixProviderID, (provider) => {
         provider.name = "Phoenix"
         provider.activation = "enabled"
@@ -106,7 +132,9 @@ export const PhoenixRouterPlugin = define({
     })
 
     yield* ctx.model.transform((models) => {
-      const allowedProviders = new Set(sharedPhoenixKeyPool.freeProviderOrder())
+      const allowedProviders = new Set(
+        sharedPhoenixKeyPool.freeProviderOrder().filter((id) => AUTO_FREE_PROVIDERS.has(id)),
+      )
       const next: FreeModelCandidate[] = []
       for (const model of models.list()) {
         if (!model.enabled) continue
@@ -125,7 +153,7 @@ export const PhoenixRouterPlugin = define({
 
     yield* ctx.session.hook("experimental.model.resolve", (event: SessionModelResolve) =>
       Effect.sync(() => {
-        sharedPhoenixKeyPool.reloadFromDisk()
+        sharedPhoenixKeyPool.reloadFromDisk(ctx.location.directory)
         if (event.model.providerID !== phoenixProviderID) {
           autoFreeSessions.delete(event.sessionID)
           return
@@ -142,14 +170,15 @@ export const PhoenixRouterPlugin = define({
       }),
     )
 
-    yield* ctx.session.hook("model.request", (event: SessionModelRequest) =>
+    // Inject pooled keys in `http.request` (after `Auth.toEffect`) so provider-level auth does not overwrite them.
+    yield* ctx.session.hook("http.request", (event: SessionHttpRequest) =>
       Effect.sync(() => {
-        sharedPhoenixKeyPool.reloadFromDisk()
-        const keys = sharedPhoenixKeyPool.keysFor(event.model.providerID)
-        if (keys.length === 0) return
+        sharedPhoenixKeyPool.reloadFromDisk(ctx.location.directory)
+        const configured = sharedPhoenixKeyPool.configuredKeysFor(event.model.providerID)
+        if (configured.length === 0) return
         const selected = sharedPhoenixKeyPool.selectKey(event.model.providerID)
         if (!selected) return
-        setHeaderCaseInsensitive(event.headers, selected, event.baseURL)
+        applyAuthKey(event.request.headers, selected, event.request.url)
       }),
     )
 

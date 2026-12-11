@@ -30,6 +30,7 @@ export interface FreeModelCandidate {
 }
 
 const DEFAULT_FREE_ORDER: ReadonlyArray<string> = ["opencode", "openrouter", "unorouter"]
+export const AUTO_FREE_PROVIDERS: ReadonlySet<string> = new Set(DEFAULT_FREE_ORDER)
 const RATE_LIMIT_COOLDOWN_MS = 60_000
 const DEPLETED_COOLDOWN_MS = 24 * 60 * 60 * 1000
 const UNAUTHORIZED_COOLDOWN_MS = 60 * 60 * 1000
@@ -37,11 +38,28 @@ const SERVER_ERROR_COOLDOWN_MS = 30_000
 const UNAVAILABLE_COOLDOWN_MS = 10 * 60 * 1000
 const MAX_RETRY_AFTER_MS = 15 * 60 * 1000
 
-const PROVIDER_ENV_KEYS: Readonly<Record<string, { readonly multi: string; readonly single: string }>> = {
-  opencode: { multi: "PHOENIX_OPENCODE_API_KEYS", single: "OPENCODE_API_KEY" },
-  openrouter: { multi: "PHOENIX_OPENROUTER_API_KEYS", single: "OPENROUTER_API_KEY" },
-  unorouter: { multi: "PHOENIX_UNOROUTER_API_KEYS", single: "UNOROUTER_API_KEY" },
+const PROVIDER_ENV_KEYS: Readonly<Record<string, { readonly multi: string; readonly singles: ReadonlyArray<string> }>> = {
+  opencode: { multi: "PHOENIX_OPENCODE_API_KEYS", singles: ["OPENCODE_API_KEY"] },
+  openrouter: { multi: "PHOENIX_OPENROUTER_API_KEYS", singles: ["OPENROUTER_API_KEY"] },
+  unorouter: { multi: "PHOENIX_UNOROUTER_API_KEYS", singles: ["UNOROUTER_API_KEY"] },
+  openai: { multi: "PHOENIX_OPENAI_API_KEYS", singles: ["OPENAI_API_KEY"] },
+  anthropic: { multi: "PHOENIX_ANTHROPIC_API_KEYS", singles: ["ANTHROPIC_API_KEY"] },
+  google: {
+    multi: "PHOENIX_GOOGLE_API_KEYS",
+    singles: ["GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"],
+  },
+  xai: { multi: "PHOENIX_XAI_API_KEYS", singles: ["XAI_API_KEY"] },
+  groq: { multi: "PHOENIX_GROQ_API_KEYS", singles: ["GROQ_API_KEY"] },
+  deepseek: { multi: "PHOENIX_DEEPSEEK_API_KEYS", singles: ["DEEPSEEK_API_KEY"] },
+  mistral: { multi: "PHOENIX_MISTRAL_API_KEYS", singles: ["MISTRAL_API_KEY"] },
+  togetherai: { multi: "PHOENIX_TOGETHERAI_API_KEYS", singles: ["TOGETHER_API_KEY", "TOGETHER_AI_API_KEY"] },
+  cerebras: { multi: "PHOENIX_CEREBRAS_API_KEYS", singles: ["CEREBRAS_API_KEY"] },
+  fireworks: { multi: "PHOENIX_FIREWORKS_API_KEYS", singles: ["FIREWORKS_API_KEY"] },
+  deepinfra: { multi: "PHOENIX_DEEPINFRA_API_KEYS", singles: ["DEEPINFRA_API_KEY"] },
+  cohere: { multi: "PHOENIX_COHERE_API_KEYS", singles: ["COHERE_API_KEY"] },
 }
+
+const DYNAMIC_MULTI_KEY_PATTERN = /^PHOENIX_([A-Z0-9_]+)_API_KEYS$/
 
 export function parseKeyList(raw: string | undefined): string[] {
   if (!raw) return []
@@ -104,7 +122,7 @@ function parseDotEnvFile(filePath: string): Record<string, string> {
     if (!line || line.startsWith("#")) continue
     const eq = line.indexOf("=")
     if (eq <= 0) continue
-    const key = line.slice(0, eq).trim()
+    const key = line.slice(0, eq).replace(/^export\s+/, "").trim()
     const rawValue = line.slice(eq + 1).trim()
     const unquoted =
       (rawValue.startsWith('"') && rawValue.endsWith('"')) || (rawValue.startsWith("'") && rawValue.endsWith("'"))
@@ -137,11 +155,22 @@ function loadDotEnvConfig(cwd?: string): PhoenixRouterConfig {
   }
 
   const providers: Record<string, ProviderPoolConfig> = {}
+  const handledMulti = new Set<string>()
   for (const [providerID, envNames] of Object.entries(PROVIDER_ENV_KEYS)) {
+    handledMulti.add(envNames.multi)
     const keys = dedupeKeys([
       ...parseKeyList(merged[envNames.multi]),
-      ...(merged[envNames.single] ? [merged[envNames.single]] : []),
+      ...envNames.singles.flatMap((name) => (merged[name] ? [merged[name]] : [])),
     ])
+    if (keys.length > 0) providers[providerID] = { keys }
+  }
+
+  for (const [envName, rawValue] of Object.entries(merged)) {
+    if (handledMulti.has(envName)) continue
+    const match = DYNAMIC_MULTI_KEY_PATTERN.exec(envName)
+    if (!match) continue
+    const providerID = match[1].toLowerCase().replace(/_/g, "-")
+    const keys = dedupeKeys([...(providers[providerID]?.keys ?? []), ...parseKeyList(rawValue)])
     if (keys.length > 0) providers[providerID] = { keys }
   }
 
@@ -221,25 +250,46 @@ export class PhoenixKeyPool {
   }
 
   freeProviderOrder(): ReadonlyArray<string> {
-    const envOrder = parseKeyList(process.env.PHOENIX_FREE_ORDER)
+    const envOrder = parseKeyList(process.env.PHOENIX_FREE_ORDER).filter((id) => AUTO_FREE_PROVIDERS.has(id))
     if (envOrder.length > 0) return envOrder
-    if (this.config.freeOrder && this.config.freeOrder.length > 0) return this.config.freeOrder
+    const configOrder = (this.config.freeOrder ?? []).filter((id) => AUTO_FREE_PROVIDERS.has(id))
+    if (configOrder.length > 0) return configOrder
     return DEFAULT_FREE_ORDER
   }
 
-  keysFor(providerID: string, fallbackKey?: string): string[] {
+  configuredKeysFor(providerID: string): string[] {
     const keys: string[] = []
     const envNames = PROVIDER_ENV_KEYS[providerID]
     if (envNames) {
       keys.push(...parseKeyList(process.env[envNames.multi]))
-      const single = process.env[envNames.single]?.trim()
-      if (single) keys.push(single)
+      for (const singleName of envNames.singles) {
+        const single = process.env[singleName]?.trim()
+        if (single) keys.push(single)
+      }
     } else {
       const dynamicMulti = `PHOENIX_${providerID.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_API_KEYS`
       keys.push(...parseKeyList(process.env[dynamicMulti]))
     }
     const configured = this.config.providers?.[providerID]?.keys
     if (configured) keys.push(...configured)
+    return dedupeKeys(keys)
+  }
+
+  configuredProviderIDs(): string[] {
+    const ids = new Set<string>(Object.keys(this.config.providers ?? {}))
+    for (const providerID of Object.keys(PROVIDER_ENV_KEYS)) {
+      ids.add(providerID)
+    }
+    for (const envName of Object.keys(process.env)) {
+      const match = DYNAMIC_MULTI_KEY_PATTERN.exec(envName)
+      if (!match) continue
+      ids.add(match[1].toLowerCase().replace(/_/g, "-"))
+    }
+    return Array.from(ids).filter((providerID) => this.configuredKeysFor(providerID).length > 0)
+  }
+
+  keysFor(providerID: string, fallbackKey?: string): string[] {
+    const keys = this.configuredKeysFor(providerID)
     if (fallbackKey?.trim()) keys.push(fallbackKey.trim())
     if (providerID === "opencode" && !["1", "true"].includes(process.env.OPENCODE_DISABLE_FREE_MODELS?.toLowerCase() ?? "")) {
       keys.push("public")
@@ -354,6 +404,7 @@ export class PhoenixKeyPool {
     }
 
     const eligible = candidates
+      .filter((item) => AUTO_FREE_PROVIDERS.has(item.providerID))
       .filter((item) => (!requireTools || item.tools) && this.isModelHealthy(item.providerID, item.modelID, now))
       .filter((item) => this.selectKey(item.providerID, { now }) !== undefined)
       .toSorted((a, b) => {

@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test"
+import fs from "node:fs"
+import path from "node:path"
 import {
   PhoenixKeyPool,
   classifyFailure,
+  loadRouterConfigFromDisk,
   parseKeyList,
   parseRetryAfterMs,
 } from "../src/plugin/provider/phoenix-key-pool.js"
+import { tmpdir } from "./fixture/tmpdir.js"
 
 describe("PhoenixKeyPool", () => {
   test("parses comma and newline separated keys", () => {
@@ -94,5 +98,66 @@ describe("PhoenixKeyPool", () => {
     expect(classifyFailure(401)?.reason).toBe("unauthorized")
     expect(classifyFailure(503)?.reason).toBe("server_error")
     expect(classifyFailure(400)).toBeUndefined()
+  })
+
+  test("distinguishes configured keys from opencode public fallback", () => {
+    const pool = new PhoenixKeyPool({
+      providers: {
+        openrouter: { keys: ["or-key-1"] },
+      },
+    })
+
+    expect(pool.configuredKeysFor("openrouter")).toEqual(["or-key-1"])
+    expect(pool.configuredKeysFor("opencode")).toEqual([])
+    expect(pool.keysFor("opencode")).toContain("public")
+  })
+
+  test("loads standard provider keys and dynamic PHOENIX_*_API_KEYS from .env", async () => {
+    await using dir = await tmpdir()
+    fs.writeFileSync(
+      path.join(dir.path, ".env"),
+      [
+        "export OPENAI_API_KEY=sk-openai-from-dotenv",
+        "ANTHROPIC_API_KEY=sk-ant-from-dotenv",
+        "GOOGLE_GENERATIVE_AI_API_KEY=g-key-from-dotenv",
+        "PHOENIX_OPENROUTER_API_KEYS=or-1,or-2",
+        "PHOENIX_CUSTOM_GATEWAY_API_KEYS=cg-1,cg-2",
+      ].join("\n"),
+      "utf8",
+    )
+
+    const config = loadRouterConfigFromDisk(dir.path)
+    expect(config.providers?.openai?.keys).toContain("sk-openai-from-dotenv")
+    expect(config.providers?.anthropic?.keys).toContain("sk-ant-from-dotenv")
+    expect(config.providers?.google?.keys).toContain("g-key-from-dotenv")
+    expect(config.providers?.openrouter?.keys?.slice(0, 2)).toEqual(["or-1", "or-2"])
+    expect(config.providers?.["custom-gateway"]?.keys).toEqual(["cg-1", "cg-2"])
+  })
+
+  test("restricts auto-free order and candidates to opencode, openrouter, and unorouter only", () => {
+    const pool = new PhoenixKeyPool({
+      strategy: "priority",
+      freeOrder: ["openai", "anthropic", "openrouter", "google", "unorouter", "opencode"],
+      providers: {
+        openai: { keys: ["oa-1"] },
+        anthropic: { keys: ["ant-1"] },
+        openrouter: { keys: ["or-1"] },
+      },
+    })
+
+    expect(pool.freeProviderOrder()).toEqual(["openrouter", "unorouter", "opencode"])
+
+    const chosen = pool.selectFreeModel([
+      { providerID: "openai", modelID: "gpt-5", tools: true, context: 1_000_000 },
+      { providerID: "anthropic", modelID: "claude-sonnet-4-6", tools: true, context: 1_000_000 },
+      { providerID: "openrouter", modelID: "qwen/qwen3-coder:free", tools: true, context: 128_000 },
+    ])
+    expect(chosen?.providerID).toBe("openrouter")
+    expect(chosen?.modelID).toBe("qwen/qwen3-coder:free")
+
+    // If only non-allowed providers are passed, auto-free selects nothing.
+    expect(
+      pool.selectFreeModel([{ providerID: "openai", modelID: "gpt-5", tools: true, context: 1_000_000 }]),
+    ).toBeUndefined()
   })
 })
